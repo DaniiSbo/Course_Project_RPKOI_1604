@@ -3,460 +3,386 @@
  */
 
 /*
- * Файл - программа контроля облачной инфраструктуры (этап 2).
- * Программа хранит измерения компонентов WEB, DBS и IOP в одномерных
- * массивах, рассчитывает показатель Q[i] = ln(X[i] / X[i-k]) для
- * заданного k, обрабатывает ошибки, выявляет инциденты и имеет меню.
+ * Программа контроля облачной инфраструктуры.
+ * Рассчитывает Q = ln(X[i] / X[i-k]) для WEB, DBS и IOP
+ * и выявляет одновременные тревоги.
  */
 
 #include <stdio.h>
-#include <stdlib.h>
 #include <math.h>
+#include <locale.h>
 
-#define POINT_COUNT 5           /* число отсчётов */
-#define MAX_MEASURE 5           /* максимум измерений компонента */
-#define NAME_LEN 4              /* длина кода компонента */
-#define WEB_COUNT 4             /* число измерений WEB в наборе 1 */
-#define DBS_COUNT 5             /* число измерений DBS в наборе 1 */
-#define IOP_COUNT 4             /* число измерений IOP в наборе 1 */
-#define TEST_COUNT 5            /* число измерений в наборе 2 */
+#define COMPONENT_COUNT 3       /* число компонентов */
+#define POINT_COUNT 5           /* число отсчётов в тестовых наборах */
+#define NAME_LEN 4              /* длина кода с завершающим нулём */
 #define DEFAULT_K 1             /* период сравнения по умолчанию */
-#define MAX_K (MAX_MEASURE - 1) /* максимальный период сравнения */
-#define DEFAULT_L 1.0           /* порог показателя Q по умолчанию */
-#define EPS 1e-9                /* точность проверки нуля */
+#define MAX_K (POINT_COUNT - 1) /* максимальный период сравнения */
+#define DEFAULT_L 1.0           /* порог нормы по умолчанию */
+#define EPS 1e-9                /* допуск при проверке делителя */
 
-#define STATE_NONE (-1)         /* состояние не определено */
-#define STATE_NORMAL 0          /* состояние "норма" */
-#define STATE_ALARM 1           /* состояние "тревога" */
-#define STATE_ERROR 2           /* ошибка вычисления показателя */
+#define CALC_OK (-1)           /* показатель вычислен */
+#define STATE_NONE 0           /* нет пары для расчёта */
+#define STATE_NORMAL 1         /* показатель в пределах нормы */
+#define STATE_ALARM 2          /* показатель за пределами нормы */
+#define STATE_DIV_ZERO 3       /* деление на ноль */
+#define STATE_BAD_LOG 4        /* аргумент логарифма не положителен */
+#define INCIDENT_ALL_ALARM 1   /* тип инцидента: тревога всех трёх */
 
-#define CALC_SKIP (-1)          /* пропуск: нет пары для расчёта */
-#define CALC_OK 0               /* расчёт выполнен успешно */
-#define CALC_DIV_ZERO 1         /* ошибка: деление на ноль */
-#define CALC_BAD_LOG 2          /* ошибка: аргумент ln <= 0 */
+#define DATASET_CONTROL 1      /* контрольный набор варианта 25 */
+#define DATASET_ERRORS 2       /* тестовый набор с ошибками */
+#define MENU_EXIT 0            /* завершить программу */
+#define MENU_RUN 1             /* выполнить расчёт */
+#define MENU_DATASET 2         /* выбрать набор данных */
+#define MENU_SET_K 3           /* задать период сравнения */
+#define MENU_SET_L 4           /* задать порог нормы */
+#define MENU_RESET 5           /* сбросить настройки */
 
-#define INCIDENT_ALL_ALARM 1    /* тип инцидента: тревога всех трёх */
-#define DATASET_CONTROL 1       /* основной контрольный набор */
-#define DATASET_ERRORS 2        /* тестовый набор с ошибками */
-
-#define MENU_EXIT 0             /* пункт меню: выход */
-#define MENU_RUN 1              /* пункт меню: выполнить расчёт */
-#define MENU_DATASET 2          /* пункт меню: выбрать набор данных */
-#define MENU_SET_K 3            /* пункт меню: задать период k */
-#define MENU_SET_L 4            /* пункт меню: задать порог L */
-#define MENU_RESET 5            /* пункт меню: сброс настроек */
-
-/*
- * структура записи журнала инцидентов
- */
 typedef struct {
-	int time;               /* номер отсчёта */
-	int type;               /* тип инцидента */
+	int time;                  /* номер отсчёта */
+	int type;                  /* тип инцидента */
 } Incident;
 
-/*
- * структура данных и результатов одного компонента
- */
 typedef struct {
-	char name[NAME_LEN];    /* код компонента */
-	float values[MAX_MEASURE]; /* измеренные значения */
-	int times[MAX_MEASURE]; /* номера отсчётов */
-	int count;              /* число измерений */
-	double q_vals[POINT_COUNT]; /* значения показателя Q */
-	int codes[POINT_COUNT]; /* коды результата расчёта */
-	int states[POINT_COUNT]; /* состояния по отсчётам */
+	int time;                  /* номер отсчёта */
+	float value;               /* исходное значение */
+	double q;                  /* показатель при успешном расчёте */
+	int status;                /* состояние или причина отсутствия Q */
+} Measurement;
+
+typedef struct {
+	char name[NAME_LEN];                 /* код компонента */
+	int count;                           /* число измерений */
+	Measurement measures[POINT_COUNT];   /* ряд в порядке времени */
 } Component;
 
-int calc_q(float x_curr, float x_prev, double *pq);
+int calc_q(float current, float previous, double *pq);
 int check_component(Component *pcomp, int k, double limit);
-int is_incident(int web_state, int dbs_state, int iop_state);
-int find_incidents(const Component *pweb, const Component *pdbs,
-	const Component *piop, Incident incidents[]);
-int print_component_rows(const Component *pcomp, int k);
-void print_results(const Component *pweb, const Component *pdbs,
-	const Component *piop, const Incident incidents[], int inc_count,
-	int q_count, int k, double limit);
+int is_incident(const int pstates[]);
 void run_analysis(int dataset, int k, double limit);
-const char *state_name(int state);
+int print_component_table(const Component *pcomp, int k);
+void print_timeline(const Component pcomponents[]);
+const char *state_name(int status);
 int read_int_range(const char *pprompt, int min_val, int max_val);
 double read_positive_double(const char *pprompt);
 
 /*
- * Назначение: точка входа, меню настройки режима и запуска анализа.
- * Возврат: 0 при успешном завершении.
+ * Меню: выбирает набор данных, настройки и запуск анализа.
+ * Параметров нет. Возвращает 0 при завершении программы.
  */
 int main(void) {
-	int k = DEFAULT_K;              /* текущий период сравнения */
-	double limit = DEFAULT_L;       /* текущий порог нормы */
-	int dataset = DATASET_CONTROL;  /* выбранный набор данных */
-	int choice;                     /* пункт меню */
+	int dataset = DATASET_CONTROL; /* выбранный набор */
+	int k = DEFAULT_K;             /* период сравнения */
+	double limit = DEFAULT_L;      /* порог нормы */
+	int choice;                    /* пункт меню */
 
-	system("chcp 65001 > nul");
+	setlocale(LC_ALL, "Russian");
+	setlocale(LC_NUMERIC, "C");
 
-	puts("Программа контроля облачной инфраструктуры");
-	puts("Назначение: расчёт показателя Q и выявление инцидентов");
-	puts("Вариант 25: компоненты WEB, DBS, IOP, Q[i] = ln(X[i] / X[i-k])");
-	puts("");
+	puts("Программа контроля облачной инфраструктуры\n"
+		"Назначение: расчёт показателя Q и выявление инцидентов\n"
+		"Вариант 25: компоненты WEB, DBS, IOP, Q[i] = ln(X[i] / X[i-k])\n");
 
-	do {
-		printf("Режим: набор %d (%s), k = %d, L = %.2f\n",
-			dataset,
+	while (1) {
+		printf("Режим: набор %d (%s), k = %d, L = %.2f\n", dataset,
 			dataset == DATASET_CONTROL ? "вариант 25" : "тест ошибок",
 			k, limit);
-		puts("1 - Выполнить расчёт");
-		puts("2 - Выбрать набор данных (1 - вариант 25, 2 - тест ошибок)");
-		puts("3 - Задать период сравнения k");
-		puts("4 - Задать порог нормы L");
-		puts("5 - Сбросить настройки по умолчанию");
-		puts("0 - Выход");
-
+		puts("1 - Выполнить расчёт\n"
+			"2 - Выбрать набор данных (1 - вариант 25, 2 - тест ошибок)\n"
+			"3 - Задать период сравнения k\n"
+			"4 - Задать порог нормы L\n"
+			"5 - Сбросить настройки по умолчанию\n"
+			"0 - Выход");
 		choice = read_int_range("Выберите действие: ", MENU_EXIT,
 			MENU_RESET);
+		if (choice == MENU_EXIT || choice == EOF) {
+			break;
+		}
 
 		switch (choice) {
-		case MENU_RUN:
-			/* запуск анализа с текущими настройками */
+		case MENU_RUN: /* расчёт с текущими настройками */
 			run_analysis(dataset, k, limit);
 			break;
-		case MENU_DATASET:
-			/* переключение набора данных */
-			dataset = read_int_range(
-				"Номер набора (1 или 2): ",
+		case MENU_DATASET: /* выбор набора */
+			dataset = read_int_range("Номер набора (1 или 2): ",
 				DATASET_CONTROL, DATASET_ERRORS);
 			break;
-		case MENU_SET_K:
-			/* изменение периода сравнения k */
-			k = read_int_range(
-				"Введите период k (от 1 до 4): ",
+		case MENU_SET_K: /* выбор периода */
+			k = read_int_range("Введите период k (от 1 до 4): ",
 				DEFAULT_K, MAX_K);
 			break;
-		case MENU_SET_L:
-			/* изменение порога L */
+		case MENU_SET_L: /* выбор порога */
 			limit = read_positive_double(
 				"Введите положительный порог L: ");
 			break;
-		case MENU_RESET:
-			/* возврат к параметрам варианта 25 */
+		case MENU_RESET: /* параметры варианта 25 */
+			dataset = DATASET_CONTROL;
 			k = DEFAULT_K;
 			limit = DEFAULT_L;
-			dataset = DATASET_CONTROL;
 			puts("Настройки сброшены.");
 			break;
-		case MENU_EXIT:
-			/* завершение программы */
-			puts("Работа программы завершена.");
-			break;
-		default:
-			/* защита от неизвестного пункта */
+		default: /* неизвестное действие */
 			puts("Неверный пункт меню.");
 			break;
 		}
-		if (choice != MENU_EXIT) {
-			puts("");
+		if (dataset == EOF || k == EOF || limit == 0.0) {
+			break;
 		}
-	} while (choice != MENU_EXIT);
+		puts("");
+	}
 
-	system("pause");
+	puts("Работа программы завершена.");
 	return 0;
 }
 
 /*
- * Назначение: вычисление Q = ln(x_curr / x_prev) с проверкой ошибок.
- * Параметры: x_curr - текущее значение X[i];
- *            x_prev - предыдущее значение X[i-k];
- *            pq - указатель для записи результата.
- * Возврат: код CALC_OK, CALC_DIV_ZERO или CALC_BAD_LOG.
+ * Вычисляет логарифм отношения current к previous.
+ * current и previous — значения X[i] и X[i-k]; pq — адрес результата.
+ * Возвращает CALC_OK или код ошибки, в случае ошибки не изменяет *pq.
  */
-int calc_q(float x_curr, float x_prev, double *pq) {
-	double ratio;   /* отношение X[i] к X[i-k] */
+int calc_q(float current, float previous, double *pq) {
+	double ratio; /* отношение двух измерений */
 
-	if (fabs((double)x_prev) < EPS) {
-		return CALC_DIV_ZERO;
+	if (fabs(previous) < EPS) {
+		return STATE_DIV_ZERO;
 	}
-
-	ratio = (double)x_curr / x_prev;
-
+	ratio = (double)current / previous;
 	if (ratio <= 0.0) {
-		return CALC_BAD_LOG;
+		return STATE_BAD_LOG;
 	}
-
 	*pq = log(ratio);
 	return CALC_OK;
 }
 
 /*
- * Назначение: расчёт показателя Q и состояний одного компонента.
- * Параметры: pcomp - указатель на структуру компонента;
- *            k - период сравнения;
- *            limit - порог L диапазона нормы.
- * Возврат: число успешно рассчитанных значений Q.
+ * Заполняет результаты ряда pcomp для периода k и порога limit.
+ * Первые k измерений не имеют пары. Возвращает число найденных Q.
  */
 int check_component(Component *pcomp, int k, double limit) {
-	int i;          /* индекс измерения и отсчёта */
-	int pos;        /* индекс отсчёта в массиве результатов */
-	int code;       /* код завершения calc_q */
-	int ok_cnt = 0; /* число успешных расчётов */
-	double q = 0.0; /* вычисленное значение Q */
-
-	for (i = 0; i < POINT_COUNT; i++) {
-		pcomp->q_vals[i] = 0.0;
-		pcomp->codes[i] = CALC_SKIP;
-		pcomp->states[i] = STATE_NONE;
-	}
+	int i;
+	int count = 0; /* число успешных вычислений */
 
 	for (i = k; i < pcomp->count; i++) {
-		pos = pcomp->times[i] - 1;
-		if (pos < 0 || pos >= POINT_COUNT) {
-			continue;
-		}
+		Measurement *pmeasure = &pcomp->measures[i]; /* текущая запись */
 
-		code = calc_q(pcomp->values[i], pcomp->values[i - k], &q);
-		pcomp->codes[pos] = code;
-
-		if (code == CALC_OK) {
-			pcomp->q_vals[pos] = q;
-			if (q < -limit || q > limit) {
-				pcomp->states[pos] = STATE_ALARM;
-			} else {
-				pcomp->states[pos] = STATE_NORMAL;
-			}
-			ok_cnt++;
-		} else {
-			pcomp->states[pos] = STATE_ERROR;
-		}
-	}
-
-	return ok_cnt;
-}
-
-/*
- * Назначение: проверка правила инцидента для одного отсчёта.
- * Параметры: web_state, dbs_state, iop_state - состояния компонентов.
- * Возврат: 1, если все три компонента в состоянии тревоги, иначе 0.
- */
-int is_incident(int web_state, int dbs_state, int iop_state) {
-	return web_state == STATE_ALARM && dbs_state == STATE_ALARM
-		&& iop_state == STATE_ALARM;
-}
-
-/*
- * Назначение: поиск инцидентов по всем отсчётам и запись в журнал.
- * Параметры: pweb, pdbs, piop - данные трёх компонентов;
- *            incidents - массив записей инцидентов.
- * Возврат: количество обнаруженных инцидентов.
- */
-int find_incidents(const Component *pweb, const Component *pdbs,
-	const Component *piop, Incident incidents[]) {
-	int t;          /* индекс отсчёта */
-	int count = 0;  /* счётчик инцидентов */
-
-	for (t = 0; t < POINT_COUNT; t++) {
-		if (is_incident(pweb->states[t], pdbs->states[t],
-			piop->states[t])) {
-			incidents[count].time = t + 1;
-			incidents[count].type = INCIDENT_ALL_ALARM;
+		pmeasure->status = calc_q(pmeasure->value,
+			pcomp->measures[i - k].value, &pmeasure->q);
+		if (pmeasure->status == CALC_OK) {
+			pmeasure->status = fabs(pmeasure->q) > limit
+				? STATE_ALARM : STATE_NORMAL;
 			count++;
 		}
 	}
-
 	return count;
 }
 
 /*
- * Назначение: печать строк таблицы 1 для одного компонента.
- * Параметры: pcomp - указатель на данные компонента;
- *            k - период сравнения.
- * Возврат: число строк с ошибками вычислений.
+ * Проверяет состояния pstates всех компонентов на одном отсчёте.
+ * Возвращает 1, если все в тревоге, иначе 0.
  */
-int print_component_rows(const Component *pcomp, int k) {
-	int i;          /* индекс измерения */
-	int pos;        /* индекс отсчёта */
-	int errs = 0;   /* счётчик ошибок */
+int is_incident(const int pstates[]) {
+	int i;
 
-	for (i = 0; i < pcomp->count; i++) {
-		pos = pcomp->times[i] - 1;
-		printf("%-9s %-7d %-5.1f ", pcomp->name,
-			pcomp->times[i], pcomp->values[i]);
-		if (i < k) {
-			printf("%-9s %-6s нет Q    %s\n", "-", "-",
-				"пропуск (первые k)");
-		} else if (pcomp->codes[pos] == CALC_OK) {
-			printf("%-9d %-6.1f %-8.4f %s\n",
-				pcomp->times[i - k], pcomp->values[i - k],
-				pcomp->q_vals[pos],
-				state_name(pcomp->states[pos]));
-		} else {
-			printf("%-9d %-6.1f ОШИБКА   %s\n",
-				pcomp->times[i - k], pcomp->values[i - k],
-				pcomp->codes[pos] == CALC_DIV_ZERO
-					? "деление на 0" : "аргумент ln <= 0");
-			errs++;
+	for (i = 0; i < COMPONENT_COUNT; i++) {
+		if (pstates[i] != STATE_ALARM) {
+			return 0;
 		}
 	}
-
-	return errs;
+	return 1;
 }
 
 /*
- * Назначение: вывод таблиц расчёта, состояний и журнала инцидентов.
- * Параметры: pweb, pdbs, piop - результаты по компонентам;
- *            incidents - массив инцидентов;
- *            inc_count - число инцидентов;
- *            q_count - число рассчитанных Q;
- *            k - период сравнения;
- *            limit - порог L.
+ * Рассчитывает и выводит результаты набора dataset с периодом k
+ * и порогом limit. Ничего не возвращает.
  */
-void print_results(const Component *pweb, const Component *pdbs,
-	const Component *piop, const Incident incidents[], int inc_count,
-	int q_count, int k, double limit) {
-	int t;          /* индекс отсчёта или инцидента */
-	int errs = 0;   /* общее число ошибок вычислений */
+void run_analysis(int dataset, int k, double limit) {
+	/* Оба набора уже упорядочены по времени внутри каждого ряда. */
+	Component control[COMPONENT_COUNT] = {
+		{"WEB", POINT_COUNT - 1, {
+			{1, 41.9f, 0.0, STATE_NONE}, {3, 48.3f, 0.0, STATE_NONE},
+			{4, 48.8f, 0.0, STATE_NONE}, {5, 49.3f, 0.0, STATE_NONE}
+		}},
+		{"DBS", POINT_COUNT, {
+			{1, 57.4f, 0.0, STATE_NONE}, {2, 55.4f, 0.0, STATE_NONE},
+			{3, 53.4f, 0.0, STATE_NONE}, {4, 51.4f, 0.0, STATE_NONE},
+			{5, 54.8f, 0.0, STATE_NONE}
+		}},
+		{"IOP", POINT_COUNT - 1, {
+			{1, 30.2f, 0.0, STATE_NONE}, {2, 29.5f, 0.0, STATE_NONE},
+			{3, 34.1f, 0.0, STATE_NONE}, {5, 32.6f, 0.0, STATE_NONE}
+		}}
+	};
+	Component errors[COMPONENT_COUNT] = {
+		{"WEB", POINT_COUNT, {
+			{1, 10.0f, 0.0, STATE_NONE}, {2, 30.0f, 0.0, STATE_NONE},
+			{3, 0.0f, 0.0, STATE_NONE}, {4, 15.0f, 0.0, STATE_NONE},
+			{5, -5.0f, 0.0, STATE_NONE}
+		}},
+		{"DBS", POINT_COUNT, {
+			{1, 40.0f, 0.0, STATE_NONE}, {2, 10.0f, 0.0, STATE_NONE},
+			{3, 12.0f, 0.0, STATE_NONE}, {4, 12.5f, 0.0, STATE_NONE},
+			{5, 0.0f, 0.0, STATE_NONE}
+		}},
+		{"IOP", POINT_COUNT, {
+			{1, 5.0f, 0.0, STATE_NONE}, {2, 20.0f, 0.0, STATE_NONE},
+			{3, 21.0f, 0.0, STATE_NONE}, {4, 19.0f, 0.0, STATE_NONE},
+			{5, 18.0f, 0.0, STATE_NONE}
+		}}
+	};
+	/* Результаты записываются прямо в выбранный набор. */
+	Component *pcomponents = dataset == DATASET_CONTROL ? control : errors;
+	int i;
+	int q_count = 0;     /* число рассчитанных Q */
+	int error_count = 0; /* число ошибок вычисления */
 
 	printf("\nПараметры: k = %d, L = %.2f, норма: [%.2f; %.2f]\n",
 		k, limit, -limit, limit);
-	puts("\nТаблица 1. Расчёт показателя Q по измерениям");
-	puts("Компонент Время i X[i]  Время i-k X[i-k] Q        Состояние");
+	puts("\nТаблица 1. Расчёт показателя Q по измерениям\n"
+		"Компонент Время i X[i]  Время i-k X[i-k] Q        Состояние");
+	for (i = 0; i < COMPONENT_COUNT; i++) {
+		q_count += check_component(&pcomponents[i], k, limit);
+		error_count += print_component_table(&pcomponents[i], k);
+	}
+	print_timeline(pcomponents);
+	printf("\nРассчитано значений Q: %d, ошибок вычислений: %d\n",
+		q_count, error_count);
+}
 
-	errs += print_component_rows(pweb, k);
-	errs += print_component_rows(pdbs, k);
-	errs += print_component_rows(piop, k);
+/*
+ * Выводит строки расчёта для ряда pcomp, сравнивая с шагом k.
+ * Возвращает число строк с ошибками вычисления.
+ */
+int print_component_table(const Component *pcomp, int k) {
+	int i;
+	int errors = 0; /* число строк с ошибками */
 
-	puts("\nТаблица 2. Состояния компонентов по отсчётам");
-	puts("Время\tWEB\tDBS\tIOP\tИнцидент");
+	for (i = 0; i < pcomp->count; i++) {
+		const Measurement *pmeasure = &pcomp->measures[i]; /* измерение */
+		int status = pmeasure->status;                     /* результат */
 
-	for (t = 0; t < POINT_COUNT; t++) {
-		printf("%d\t%s\t%s\t%s\t%s\n", t + 1,
-			state_name(pweb->states[t]),
-			state_name(pdbs->states[t]),
-			state_name(piop->states[t]),
-			is_incident(pweb->states[t], pdbs->states[t],
-				piop->states[t]) ? "ДА" : "нет");
+		printf("%-9s %-7d %-5.1f ", pcomp->name, pmeasure->time,
+			pmeasure->value);
+		if (i < k) {
+			printf("%-9s %-6s нет Q    пропуск (первые k)\n", "-", "-");
+			continue;
+		}
+		printf("%-9d %-6.1f ", pcomp->measures[i - k].time,
+			pcomp->measures[i - k].value);
+		if (status == STATE_DIV_ZERO || status == STATE_BAD_LOG) {
+			printf("ОШИБКА   %s\n", status == STATE_DIV_ZERO
+				? "деление на 0" : "аргумент ln <= 0");
+			errors++;
+		} else {
+			printf("%-8.4f %s\n", pmeasure->q, state_name(status));
+		}
+	}
+	return errors;
+}
+
+/*
+ * Выводит состояния рядов pcomponents по общему времени и журнал.
+ * Сопоставляет только записи одного отсчёта. Ничего не возвращает.
+ */
+void print_timeline(const Component pcomponents[]) {
+	Incident incidents[POINT_COUNT];      /* журнал инцидентов */
+	int positions[COMPONENT_COUNT] = {0}; /* индексы следующих измерений */
+	int states[COMPONENT_COUNT];          /* состояния текущего отсчёта */
+	int count = 0;                        /* число записей в журнале */
+	int time;                             /* номер отсчёта */
+	int i;
+
+	puts("\nТаблица 2. Состояния компонентов по отсчётам\n"
+		"Время\tWEB\tDBS\tIOP\tИнцидент");
+	for (time = 1; time <= POINT_COUNT; time++) {
+		printf("%d\t", time);
+		for (i = 0; i < COMPONENT_COUNT; i++) {
+			const Component *pcomp = &pcomponents[i]; /* текущий ряд */
+			int pos = positions[i];                   /* индекс в ряду */
+
+			states[i] = STATE_NONE;
+			if (pos < pcomp->count && pcomp->measures[pos].time == time) {
+				states[i] = pcomp->measures[pos].status;
+				positions[i]++;
+			}
+			printf("%s\t", state_name(states[i]));
+		}
+		if (is_incident(states)) {
+			incidents[count].time = time;
+			incidents[count].type = INCIDENT_ALL_ALARM;
+			count++;
+			puts("ДА");
+		} else {
+			puts("нет");
+		}
 	}
 
 	puts("\nЖурнал инцидентов:");
-	if (inc_count == 0) {
+	if (count == 0) {
 		puts("Инцидентов не обнаружено.");
-	} else {
-		for (t = 0; t < inc_count; t++) {
-			printf("Время %d, тип %d\n", incidents[t].time,
-				incidents[t].type);
-		}
 	}
-
-	printf("\nРассчитано значений Q: %d, ошибок вычислений: %d\n",
-		q_count, errs);
+	for (i = 0; i < count; i++) {
+		printf("Время %d, тип %d\n", incidents[i].time, incidents[i].type);
+	}
 }
 
 /*
- * Назначение: подготовка выбранного набора данных и запуск анализа.
- * Параметры: dataset - номер набора данных (1 или 2);
- *            k - период сравнения;
- *            limit - порог L.
+ * Возвращает текстовое название состояния status для таблицы.
  */
-void run_analysis(int dataset, int k, double limit) {
-	Component ctrl_web = {"WEB", {41.9f, 48.3f, 48.8f, 49.3f},
-		{1, 3, 4, 5}, WEB_COUNT, {0}, {0}, {0}};
-	Component ctrl_dbs = {"DBS", {57.4f, 55.4f, 53.4f, 51.4f, 54.8f},
-		{1, 2, 3, 4, 5}, DBS_COUNT, {0}, {0}, {0}};
-	Component ctrl_iop = {"IOP", {30.2f, 29.5f, 34.1f, 32.6f},
-		{1, 2, 3, 5}, IOP_COUNT, {0}, {0}, {0}};
-	Component err_web = {"WEB", {10.0f, 30.0f, 0.0f, 15.0f, -5.0f},
-		{1, 2, 3, 4, 5}, TEST_COUNT, {0}, {0}, {0}};
-	Component err_dbs = {"DBS", {40.0f, 10.0f, 12.0f, 12.5f, 0.0f},
-		{1, 2, 3, 4, 5}, TEST_COUNT, {0}, {0}, {0}};
-	Component err_iop = {"IOP", {5.0f, 20.0f, 21.0f, 19.0f, 18.0f},
-		{1, 2, 3, 4, 5}, TEST_COUNT, {0}, {0}, {0}};
-	Component web;                   /* рабочий ряд WEB */
-	Component dbs;                   /* рабочий ряд DBS */
-	Component iop;                   /* рабочий ряд IOP */
-	Incident incidents[POINT_COUNT]; /* журнал инцидентов */
-	int q_count = 0;                 /* число рассчитанных Q */
-	int inc_count;                   /* число инцидентов */
+const char *state_name(int status) {
 
-	if (dataset == DATASET_CONTROL) {
-		web = ctrl_web;
-		dbs = ctrl_dbs;
-		iop = ctrl_iop;
-	} else {
-		web = err_web;
-		dbs = err_dbs;
-		iop = err_iop;
+	if (status == STATE_NORMAL) {
+		return "НОРМА";
 	}
-
-	q_count += check_component(&web, k, limit);
-	q_count += check_component(&dbs, k, limit);
-	q_count += check_component(&iop, k, limit);
-
-	inc_count = find_incidents(&web, &dbs, &iop, incidents);
-	print_results(&web, &dbs, &iop, incidents, inc_count, q_count,
-		k, limit);
-}
-
-/*
- * Назначение: текстовое название состояния компонента.
- * Параметр: state - код состояния.
- * Возврат: указатель на строку с названием состояния.
- */
-const char *state_name(int state) {
-	if (state == STATE_NONE) {
-		return "нет Q";
-	}
-	if (state == STATE_ALARM) {
+	if (status == STATE_ALARM) {
 		return "ТРЕВОГА";
 	}
-	if (state == STATE_ERROR) {
-		return "ОШИБКА";
-	}
-	return "НОРМА";
+	return status == STATE_NONE ? "нет Q" : "ОШИБКА";
 }
 
 /*
- * Назначение: безопасный ввод целого числа в заданном диапазоне.
- * Параметры: pprompt - строка приглашения ко вводу;
- *            min_val, max_val - границы допустимого диапазона.
- * Возврат: корректно введённое целое число.
+ * Показывает pprompt, принимает целое число от min_val до max_val.
+ * Возвращает введённое число либо EOF при завершении ввода.
  */
 int read_int_range(const char *pprompt, int min_val, int max_val) {
-	int val;        /* введённое значение */
-	int ok = 0;     /* флаг успешного ввода */
-	int ch;         /* символ для очистки буфера */
+	int value; /* введённое число */
+	int items; /* результат scanf */
+	int ch;    /* символ до конца строки */
 
-	while (!ok) {
+	while (1) {
 		printf("%s", pprompt);
-		if (scanf("%d", &val) == 1 && val >= min_val
-			&& val <= max_val) {
-			ok = 1;
-		} else {
-			printf("Ошибка: введите целое число от %d до %d.\n",
-				min_val, max_val);
-		}
+		items = scanf("%d", &value);
 		while ((ch = getchar()) != '\n' && ch != EOF) {
 		}
+		if (items == 1 && value >= min_val && value <= max_val) {
+			return value;
+		}
+		if (ch == EOF) {
+			return EOF;
+		}
+		printf("Ошибка: введите целое число от %d до %d.\n",
+			min_val, max_val);
 	}
-
-	return val;
 }
 
 /*
- * Назначение: безопасный ввод положительного вещественного числа.
- * Параметр: pprompt - строка приглашения ко вводу.
- * Возврат: введённое число больше нуля.
+ * Показывает pprompt, принимает положительный вещественный порог.
+ * Возвращает введённое число либо 0 при завершении ввода.
  */
 double read_positive_double(const char *pprompt) {
-	double val;     /* введённое значение */
-	int ok = 0;     /* флаг успешного ввода */
-	int ch;         /* символ для очистки буфера */
+	double value; /* введённый порог */
+	int items;    /* результат scanf */
+	int ch;       /* символ до конца строки */
 
-	while (!ok) {
+	while (1) {
 		printf("%s", pprompt);
-		if (scanf("%lf", &val) == 1 && val > 0.0) {
-			ok = 1;
-		} else {
-			puts("Ошибка: введите число больше нуля.");
-		}
+		items = scanf("%lf", &value);
 		while ((ch = getchar()) != '\n' && ch != EOF) {
 		}
+		if (items == 1 && value > 0.0) {
+			return value;
+		}
+		if (ch == EOF) {
+			return 0.0;
+		}
+		puts("Ошибка: введите число больше нуля.");
 	}
-
-	return val;
 }
